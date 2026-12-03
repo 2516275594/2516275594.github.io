@@ -1,0 +1,85 @@
+name: Platform Keep Alive
+
+on:
+  schedule:
+    # Daily at 07:23 UTC (15:23 Asia/Taipei); avoid the top of the hour.
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: platform-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check GitHub Pages
+        shell: bash
+        run: |
+          set -euo pipefail
+          for url in \
+            "https://2516275594.github.io/" \
+            "https://2516275594.github.io/mima.html" \
+            "https://2516275594.github.io/html/text.html"; do
+            echo "Checking $url"
+            curl --fail --silent --show-error --location \
+              --retry 3 --retry-delay 2 --retry-connrefused \
+              --output /dev/null "$url"
+          done
+          echo "All GitHub Pages endpoints returned successful HTTP responses."
+
+      - name: Record real database activity in Supabase
+        shell: bash
+        env:
+          SUPABASE_URL: "https://ubsdjmcnonsormczvtuq.supabase.co"
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SUPABASE_ANON_KEY" ]]; then
+            echo "::error::Add the SUPABASE_ANON_KEY repository secret before running this workflow."
+            exit 1
+          fi
+          code="$(curl --silent --show-error --location \
+            --retry 3 --retry-delay 2 --retry-connrefused \
+            --output /tmp/supabase-keepalive-response.txt \
+            --write-out "%{http_code}" \
+            --request POST "$SUPABASE_URL/rest/v1/keep_alive" \
+            --header "apikey: $SUPABASE_ANON_KEY" \
+            --header "Authorization: Bearer $SUPABASE_ANON_KEY" \
+            --header "Content-Type: application/json" \
+            --header "Prefer: return=minimal" \
+            --data '{"note":"daily GitHub Actions keep-alive"}')"
+          case "$code" in
+            200|201|204) echo "Supabase database keep-alive succeeded (HTTP $code)." ;;
+            *) echo "::error::Supabase keep-alive returned HTTP $code"; cat /tmp/supabase-keepalive-response.txt; exit 1 ;;
+          esac
+
+      - name: Refresh repository activity before GitHub's 60-day cutoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          heartbeat=".github/keepalive-heartbeat.txt"
+          now="$(date -u +%s)"
+          last=0
+          if [[ -f "$heartbeat" ]]; then
+            last="$(cat "$heartbeat" | tr -d '[:space:]')"
+          fi
+          if ! [[ "$last" =~ ^[0-9]+$ ]]; then last=0; fi
+
+          # Commit at most once every 50 days; daily runs do not create noisy commits.
+          if (( now - last >= 50 * 24 * 60 * 60 )); then
+            printf '%s\n' "$now" > "$heartbeat"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add "$heartbeat"
+            git commit -m "chore: refresh scheduled workflow activity"
+            git push origin HEAD:main
+            echo "Repository activity heartbeat committed."
+          else
+            echo "Repository activity heartbeat is fresh; no commit needed."
+          fi
